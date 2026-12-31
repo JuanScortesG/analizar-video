@@ -1,31 +1,37 @@
-"""analizar-video: URL (YouTube / TikTok / Instagram) -> transcript + keyframes + metadata.
-The script only produces raw material; the summary is written by Claude from its output.
+"""analizar-video v2 — extraction core.
+SOURCE (YouTube / TikTok / Instagram URL, or a local video file) -> video, transcript (+ word timings),
+keyframes with exact frame number + time, metadata.json. Claude writes the report / study from it.
 
-usage: analizar.py URL [--out-dir DIR] [--force-whisper] [--model tiny|base|small|medium|large-v3] [--language es]
-                       [--scene 0.3] [--max-frames 24] [--no-frames] [--start S] [--end S]
-                       [--cleanup] [--cookies-from-browser BROWSER | --cookies FILE]
-env:   ANALIZAR_OUTPUT (default ./analizar-video-output), ANALIZAR_YTDLP (yt-dlp command)
-Run it with a python that has faster-whisper (and yt-dlp); nothing depends on the cwd.
+usage: analizar.py SOURCE [--mode entender|estudiar] [--out-dir DIR] [--quality 480|720|1080|best]
+                          [--force-whisper] [--model tiny|base|small|medium|large-v3] [--language es]
+                          [--scene 0.3] [--max-frames N] [--no-frames] [--no-transcript] [--start S] [--end S]
+                          [--cleanup] [--cookies-from-browser BROWSER | --cookies FILE]
+--mode estudiar: defaults to --quality 1080 and --max-frames 40, keeps the video, and then runs
+                 `estudio.py auto` (shots, drawing rate, camera, palette, audio, one contact sheet per shot).
+env: ANALIZAR_OUTPUT (default ./analizar-video-output), ANALIZAR_YTDLP (yt-dlp command)
 Prints one JSON object (metadata + paths + timings) as the last stdout block.
 """
 import argparse, gc, glob, json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from av_util import run, probe  # noqa: E402
+
 T = {}
 YTDLP = None
 
-# yt-dlp format selector for the keyframe video, per platform
-FORMATS = {
-    "youtube": "bv*[height<=480][ext=mp4]/bv*[height<=480]/worst",
-    # IG DASH video-only starts at 1280p; progressive mp4 reports height=None
-    "instagram": "b[height<=480][ext=mp4]/bv*[height<=480]+ba/b[ext=mp4]/worst*[vcodec!=none]",
-    "tiktok": "bv*[height<=480]/b[height<=480]/worst*[vcodec!=none]",
-}
-PLATFORMS = {"youtube": "youtube", "tiktok": "tiktok", "instagram": "instagram"}
 
-
-def run(cmd):
-    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+def fmt_for(platform, q):
+    if q == "best":
+        return "bv*+ba/b"
+    h = int(q)
+    return {
+        "youtube": f"bv*[height<={h}][ext=mp4]+ba/bv*[height<={h}]+ba/b[height<={h}]/worst",
+        # IG DASH video-only starts at 1280p; progressive mp4 reports height=None
+        "instagram": f"b[height<={h}][ext=mp4]/bv*[height<={h}]+ba/b[ext=mp4]/worst*[vcodec!=none]",
+        # TikTok is vertical: limit the short side (width)
+        "tiktok": f"b[width<={h}]/bv*[width<={h}]+ba/b/worst*[vcodec!=none]",
+    }.get(platform, f"bv*[height<={h}]+ba/b[height<={h}]/b")
 
 
 class timed:
@@ -54,7 +60,7 @@ def find_ytdlp():
 
 def platform_of(d):
     k = (d.get("extractor_key") or d.get("extractor") or "").lower()
-    for p in PLATFORMS:
+    for p in ("youtube", "tiktok", "instagram"):
         if p in k:
             return p
     return "other"
@@ -80,7 +86,7 @@ def parse_vtt(path):
 
 
 def get_subs(url, d, out, cookie_args, language=None):
-    lang = d.get("language") or language  # --language picks the track when metadata has none
+    lang = d.get("language") or language
     manual = d.get("subtitles") or {}
     auto = d.get("automatic_captions") or {}
     if lang:
@@ -106,12 +112,6 @@ def get_subs(url, d, out, cookie_args, language=None):
     return (parse_vtt(files[0]), f"{src}:{l}") if files else (None, None)
 
 
-def probe_duration(path):
-    r = run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)])
-    try: return round(float(r.stdout.strip()), 1)
-    except ValueError: return None
-
-
 def cuda_usable():
     try:
         import ctranslate2
@@ -120,137 +120,181 @@ def cuda_usable():
         return False
 
 
-def transcribe(url, out, model_name, language, start, end, cookie_args):
-    for f in glob.glob(str(out / "audio.*")): os.remove(f)
-    with timed("audio_download"):
-        run(YTDLP + cookie_args + ["-f", "bestaudio", "-x", "--audio-format", "mp3", "--audio-quality", "5",
-                                   "-o", str(out / "audio.%(ext)s"), url])
+def extract_audio(video, out):
     audio = out / "audio.mp3"
-    if not audio.exists():
-        sys.exit("audio download failed (see Troubleshooting: private/login-gated or yt-dlp outdated)")
-    if start or end:  # transcribe only the requested range
+    run(["ffmpeg", "-y", "-v", "error", "-i", str(video), "-vn", "-ac", "1", "-q:a", "5", str(audio)])
+    return audio if audio.exists() else None
+
+
+def transcribe(audio, out, model_name, language, start, end):
+    if start or end:
         cut = out / "audio_range.mp3"
-        cmd = ["ffmpeg", "-y", "-ss", str(start or 0)] + (["-to", str(end)] if end else []) + ["-i", str(audio), str(cut)]
-        run(cmd); audio = cut
+        run(["ffmpeg", "-y", "-v", "error", "-ss", str(start or 0)] + (["-to", str(end)] if end else []) +
+            ["-i", str(audio), str(cut)])
+        audio = cut
     from faster_whisper import WhisperModel
     m = segs = info = None
     dev = "cpu"
-    if cuda_usable():  # skip the CUDA attempt entirely when no device is visible
+    kw = dict(vad_filter=True, language=language, word_timestamps=True)
+    if cuda_usable():
         try:
             m = WhisperModel(model_name, device="cuda", compute_type="int8_float16"); dev = "cuda"
-            segs, info = m.transcribe(str(audio), vad_filter=True, language=language)
-            segs = list(segs)
+            segs, info = m.transcribe(str(audio), **kw); segs = list(segs)
         except Exception as e:  # e.g. cublas64_12.dll missing -> CPU
             print("cuda failed, cpu fallback:", str(e)[:120])
-            m = None; gc.collect()  # free the half-built CUDA model, else CPU load dies with mkl_malloc
-            dev = "cpu"
+            m = None; gc.collect(); dev = "cpu"
     if dev == "cpu":
         m = WhisperModel(model_name, device="cpu", compute_type="int8")
-        segs, info = m.transcribe(str(audio), vad_filter=True, language=language)
-        segs = list(segs)
+        segs, info = m.transcribe(str(audio), **kw); segs = list(segs)
     off = start or 0
     cues = [(s.start + off, s.text.strip()) for s in segs]
-    return cues, f"whisper:{model_name}:{dev}:lang={info.language}"
+    words = [dict(t=round(w.start + off, 3), end=round(w.end + off, 3), w=w.word.strip(), p=round(w.probability, 2))
+             for s in segs for w in (s.words or [])]
+    return cues, words, f"whisper:{model_name}:{dev}:lang={info.language}:p={info.language_probability:.2f}"
 
 
-def frames(url, out, scene, max_frames, duration, start, end, platform, cookie_args):
+def keyframes(video, out, scene, max_frames, info, start, end):
+    """Scene-change keyframes (fallback: fixed interval), named frame_NNN_fFFFFF_tSSS.SSSs.jpg."""
     fdir = out / "frames"
     shutil.rmtree(fdir, ignore_errors=True); fdir.mkdir()
-    vid = out / "video.mp4"
-    for f in glob.glob(str(out / "video.*")): os.remove(f)
-    with timed("video_download"):
-        run(YTDLP + cookie_args + ["-f", FORMATS.get(platform, FORMATS["youtube"]), "--merge-output-format", "mp4",
-                                   "-o", str(out / "video.%(ext)s"), url])
-    c = glob.glob(str(out / "video.*"))
-    if not c: return []
-    vid = Path(c[0])
+    fps = info["fps"]
     rng = (["-ss", str(start)] if start else []) + (["-to", str(end)] if end else [])
     off = start or 0
-    times = []
     with timed("frames_scene"):
-        r = run(["ffmpeg", "-y"] + rng + ["-i", str(vid), "-vf", f"select='gt(scene,{scene})',showinfo,scale=640:-2",
-                "-vsync", "vfr", "-q:v", "4", str(fdir / "scene_%03d.jpg")])
+        r = run(["ffmpeg", "-y"] + rng + ["-i", str(video), "-vf", f"select='gt(scene,{scene})',showinfo,scale=640:-2",
+                 "-vsync", "vfr", "-q:v", "3", str(fdir / "scene_%03d.jpg")])
         times = [float(x) + off for x in re.findall(r"pts_time:([\d.]+)", r.stderr)]
     files = sorted(fdir.glob("scene_*.jpg"))
-    if len(files) < 4:  # scene detection too sparse -> fixed interval
-        span = (end or duration) - off
-        iv = max(5, int(span / max_frames))
+    span = (end or info["duration"] or 0) - off
+    if len(files) < 4 and span > 0:  # too sparse -> fixed interval
+        iv = max(span / max_frames, 0.5)
         for f in files: f.unlink()
         with timed("frames_interval"):
-            run(["ffmpeg", "-y"] + rng + ["-i", str(vid), "-vf", f"fps=1/{iv},scale=640:-2", "-q:v", "4",
+            run(["ffmpeg", "-y"] + rng + ["-i", str(video), "-vf", f"fps=1/{iv:.3f},scale=640:-2", "-q:v", "3",
                                          str(fdir / "iv_%03d.jpg")])
-        files = sorted(fdir.glob("iv_*.jpg")); times = [off + i * iv for i in range(len(files))]
-    pairs = list(zip(files, times + [0] * (len(files) - len(times))))
-    if len(pairs) > max_frames:  # thin evenly
+        files = sorted(fdir.glob("iv_*.jpg")); times = [off + (i + 0.5) * iv for i in range(len(files))]
+    pairs = [(f, t) for f, t in zip(files, times)]
+    for f in files[len(times):]: f.unlink()  # never invent timestamps
+    if len(pairs) > max_frames:
         keep = {pairs[int(i * len(pairs) / max_frames)][0] for i in range(max_frames)}
         for f, _ in pairs:
             if f not in keep: f.unlink()
         pairs = [p for p in pairs if p[0] in keep]
     res = []
-    for i, (f, t) in enumerate(pairs):  # timestamped names: frame_001_t0123s.jpg
-        new = f.with_name(f"frame_{i + 1:03d}_t{int(t):05d}s.jpg"); f.rename(new); res.append(new.name)
+    for i, (f, t) in enumerate(pairs):
+        new = f.with_name(f"frame_{i + 1:03d}_f{int(round(t * fps)):05d}_t{t:07.3f}s.jpg")
+        f.rename(new); res.append(new.name)
     return res
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("url")
+    ap.add_argument("source", help="URL or local video file")
+    ap.add_argument("--mode", choices=["entender", "estudiar"], default="entender")
     ap.add_argument("--out-dir", default=os.environ.get("ANALIZAR_OUTPUT", "./analizar-video-output"))
+    ap.add_argument("--quality", default=None, choices=["480", "720", "1080", "best"])
     ap.add_argument("--force-whisper", action="store_true")
     ap.add_argument("--model", default="small", choices=["tiny", "base", "small", "medium", "large-v3"])
-    ap.add_argument("--language", default=None, help="Whisper language and, when metadata has none, the caption track (default: auto-detect)")
+    ap.add_argument("--language", default=None)
     ap.add_argument("--scene", type=float, default=0.3)
-    ap.add_argument("--max-frames", type=int, default=24)
+    ap.add_argument("--max-frames", type=int, default=None)
     ap.add_argument("--no-frames", action="store_true")
-    ap.add_argument("--start", type=float, default=None, help="range start, seconds")
-    ap.add_argument("--end", type=float, default=None, help="range end, seconds")
-    ap.add_argument("--cleanup", action="store_true", help="delete video.mp4/audio.mp3 after processing")
+    ap.add_argument("--no-transcript", action="store_true")
+    ap.add_argument("--start", type=float, default=None)
+    ap.add_argument("--end", type=float, default=None)
+    ap.add_argument("--cleanup", action="store_true", help="delete video/audio after processing (not in estudiar)")
     ap.add_argument("--cookies-from-browser", default=None)
     ap.add_argument("--cookies", default=None)
     a = ap.parse_args()
-    global YTDLP
-    YTDLP = find_ytdlp()
+    study = a.mode == "estudiar"
+    q = a.quality or ("1080" if study else "480")
+    max_frames = a.max_frames or (40 if study else 24)
     cookie_args = (["--cookies-from-browser", a.cookies_from_browser] if a.cookies_from_browser else []) + \
                   (["--cookies", a.cookies] if a.cookies else [])
 
-    with timed("metadata"):
-        r = run(YTDLP + cookie_args + ["--skip-download", "-J", "--no-playlist", a.url])
-        try:
-            d = json.loads(r.stdout) if r.stdout.strip() else None
-        except ValueError:
-            d = None
-        if r.returncode != 0 or not isinstance(d, dict) or "id" not in d:
-            errs = [l for l in r.stderr.splitlines() if l.startswith("ERROR")]  # skip WARNING noise
-            sys.exit("metadata failed: " + ("\n".join(errs)[-800:] or r.stderr.strip()[-800:]
-                                            or "yt-dlp returned no video info for this URL"))
-    platform = platform_of(d)
-    vid_id = d["id"] if platform in ("youtube", "other") else f"{platform}-{d['id']}"
+    local = Path(a.source).expanduser()
+    if local.exists():
+        d = {"id": re.sub(r"[^\w-]+", "-", local.stem)[:60], "title": local.stem, "webpage_url": str(local.resolve())}
+        platform, vid_id = "local", "local-" + d["id"]
+    else:
+        global YTDLP
+        YTDLP = find_ytdlp()
+        with timed("metadata"):
+            r = run(YTDLP + cookie_args + ["--skip-download", "-J", "--no-playlist", a.source])
+            try:
+                d = json.loads(r.stdout) if r.stdout.strip() else None
+            except ValueError:
+                d = None
+            if r.returncode != 0 or not isinstance(d, dict) or "id" not in d:
+                errs = [l for l in r.stderr.splitlines() if l.startswith("ERROR")]
+                sys.exit("metadata failed: " + ("\n".join(errs)[-800:] or r.stderr.strip()[-800:]
+                                                or "yt-dlp returned no video info for this URL"))
+        platform = platform_of(d)
+        vid_id = d["id"] if platform in ("youtube", "other") else f"{platform}-{d['id']}"
     out = Path(a.out_dir).resolve() / vid_id
     out.mkdir(parents=True, exist_ok=True)
 
-    cues, method = None, None
-    if not a.force_whisper:
-        with timed("subs"): cues, method = get_subs(a.url, d, out, cookie_args, a.language)
-    if not cues:
-        with timed("transcribe"): cues, method = transcribe(a.url, out, a.model, a.language, a.start, a.end, cookie_args)
-    elif a.start or a.end:
-        cues = [c for c in cues if (a.start or 0) <= c[0] <= (a.end or 1e12)]
+    # ---- video (needed for frames, audio and study) ----
+    if platform == "local":
+        video = local.resolve()
+    else:
+        for f in glob.glob(str(out / "video.*")): os.remove(f)
+        with timed("video_download"):
+            run(YTDLP + cookie_args + ["-f", fmt_for(platform, q), "--merge-output-format", "mp4",
+                                       "-o", str(out / "video.%(ext)s"), a.source])
+        c = [p for p in glob.glob(str(out / "video.*")) if not p.endswith(".part")]
+        if not c:
+            sys.exit("video download failed (private/login-gated, removed, or yt-dlp outdated)")
+        video = Path(c[0])
+    info = probe(video)
+    print("video", info)
+
+    # ---- transcript ----
+    cues, words, method = [], [], "skipped"
+    audio = None
+    if info["has_audio"]:
+        with timed("audio_extract"): audio = extract_audio(video, out)
+    if not a.no_transcript and audio:
+        if not a.force_whisper and platform == "youtube":
+            with timed("subs"): cues, method = get_subs(a.source, d, out, cookie_args, a.language)
+            cues = cues or []
+            if cues and (a.start or a.end):
+                cues = [c for c in cues if (a.start or 0) <= c[0] <= (a.end or 1e12)]
+        if not cues:
+            with timed("transcribe"):
+                cues, words, method = transcribe(audio, out, a.model, a.language, a.start, a.end)
+    elif not audio:
+        method = "no-audio-track"
     text = " ".join(t for _, t in cues)
     no_speech = not text.strip()
     if no_speech:
-        print("no speech detected: transcript is empty (silent or music-only video); rely on frames, title, description")
+        print("no speech detected: transcript empty (silent / music-only); rely on frames, title, description")
     (out / "transcript.txt").write_text(text, encoding="utf-8")
-    (out / "transcript_timed.txt").write_text("\n".join(f"[{t:7.1f}] {x}" for t, x in cues), encoding="utf-8")
+    (out / "transcript_timed.txt").write_text("\n".join(f"[{t:8.2f}] {x}" for t, x in cues), encoding="utf-8")
+    if words:
+        (out / "words.json").write_text(json.dumps(words, ensure_ascii=False), encoding="utf-8")
 
-    duration = d.get("duration") or probe_duration(out / "audio.mp3") or 60  # IG: no duration in metadata
-    names = [] if a.no_frames else frames(a.url, out, a.scene, a.max_frames, duration, a.start, a.end, platform, cookie_args)
+    duration = d.get("duration") or info["duration"]
+    info["duration"] = info["duration"] or duration
+    names = [] if a.no_frames else keyframes(video, out, a.scene, max_frames, info, a.start, a.end)
 
-    meta = {k: d.get(k) for k in ("id", "title", "channel", "language", "upload_date", "webpage_url", "view_count")}
-    meta.update(platform=platform, duration=duration, description=(d.get("description") or "")[:2000],
-                transcript_method=method, transcript_chars=len(text), no_speech=no_speech, range=[a.start, a.end],
+    meta = {k: d.get(k) for k in ("id", "title", "channel", "uploader", "language", "upload_date", "webpage_url",
+                                  "view_count", "like_count")}
+    meta.update(platform=platform, mode=a.mode, duration=duration, video=dict(info, path=str(video)),
+                description=(d.get("description") or "")[:2000], transcript_method=method,
+                transcript_chars=len(text), no_speech=no_speech, range=[a.start, a.end],
                 frames=names, output_dir=str(out), timings_s=T)
     (out / "metadata.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-    if a.cleanup:
+
+    if study:
+        with timed("estudio_auto"):
+            r = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "estudio.py"), "auto", str(out)]
+                               + (["--start", str(a.start)] if a.start else []) + (["--end", str(a.end)] if a.end else []),
+                               capture_output=True, text=True, encoding="utf-8", errors="replace")
+            print(r.stdout[-3000:], r.stderr[-1500:])
+        meta["timings_s"] = T
+        (out / "metadata.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    elif a.cleanup and platform != "local":
         for pat in ("video.*", "audio.*", "audio_range.*"):
             for f in out.glob(pat): f.unlink()
     print(json.dumps(meta, indent=2, ensure_ascii=False))

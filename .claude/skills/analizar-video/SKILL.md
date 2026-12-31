@@ -1,91 +1,125 @@
 ---
 name: analizar-video
-description: Analyze a video from a YouTube, TikTok or Instagram URL — transcript, keyframes, summary. Use when the user shares such a link and wants it watched, summarized, transcribed or explained.
+description: Analiza un video (YouTube, TikTok, Instagram o archivo local) en dos modos. ENTENDER — resumen/informe o respuesta a dudas puntuales ("¿qué dice en 2:13?", "resume este video"). ESTUDIAR — cómo está hecho para replicar la técnica en animaciones propias: timing y espaciado, física, anatomía y diseño de personaje, arte y paleta, ambiente, cámara, edición y sonido, con ficha técnica y prompts de IA listos. Úsala cuando el usuario comparte un video o enlace y pide verlo, resumirlo, transcribirlo, preguntar algo de él, o estudiar/analizar su animación, estilo, movimiento o "cómo lo hicieron". Analyze a video: summarize, answer questions, or study its animation craft.
 ---
 
-`scripts/analizar.py` produces the raw material (transcript, timestamped keyframes, metadata). **You write the summary**, from the transcript and by looking at the frames.
+`scripts/analizar.py` saca la materia prima; `scripts/estudio.py` mide (planos, timing, cámara, paleta, audio, seguimiento). **Tú escribes** el informe o el estudio, mirando hojas de contacto y fotogramas: no ves el video en movimiento, así que todo juicio sobre movimiento sale de secuencias de fotogramas y de las medidas.
+
+## 0. Elegir modo
+
+| El usuario pide… | Modo |
+|---|---|
+| resumen, de qué trata, transcripción, "¿qué pasa / qué dice en X?", dato puntual | **Entender** |
+| cómo está animado/hecho, estudiar el estilo, timing, física, anatomía, ambiente, "quiero hacer algo así" | **Estudiar** |
+
+Si pide las dos cosas, corre Estudiar (incluye todo lo de Entender).
 
 ## 1. Preflight
 
-`<skill_dir>` is the directory holding this SKILL.md; every command uses its absolute path, never the cwd.
-
-`<python>` is an interpreter with `faster-whisper` and `yt-dlp`. Resolve it in order: `$ANALIZAR_PYTHON`; the venv the user names; this repo's `prototypes/analizar-video/.venv/Scripts/python.exe`. If none works, ask the user which interpreter to use. Say which one you picked.
-
-Run, and report anything missing:
+`<skill_dir>` = carpeta de este SKILL.md; usa siempre rutas absolutas.
+`<python>` = intérprete con `faster-whisper`, `yt-dlp` y `numpy`. Orden: `$ANALIZAR_PYTHON`; el venv que diga el usuario; `<skill_dir>/.venv`. Si ninguno sirve, pregunta. Di cuál usaste.
 
 ```
-yt-dlp --version ; ffmpeg -version ; ffprobe -version ; <python> -c "import faster_whisper"
+ffmpeg -version ; ffprobe -version ; <python> -c "import faster_whisper, numpy, yt_dlp"
 ```
 
-yt-dlp is found via `ANALIZAR_YTDLP`, then `<python> -m yt_dlp`, then PATH, then next to the interpreter.
+Falta algo → **pregunta antes de instalar**: `winget install Gyan.FFmpeg`, y un venv con `pip install -r <skill_dir>/requirements.txt`. El primer uso de Whisper descarga el modelo `small` (~480 MB). Sin OpenCV ni Pillow: todo es numpy + ffmpeg.
 
-Missing tool → **ask the user before installing**, proposing: `winget install yt-dlp.yt-dlp`, `winget install Gyan.FFmpeg`, and a venv with `pip install faster-whisper yt-dlp`. The first Whisper run downloads the model (`small`, ~480 MB).
-
-Done when all four checks pass.
-
-## 2. Run
+## 2. Extraer
 
 ```
-<python> "<skill_dir>/scripts/analizar.py" "<URL>" [--out-dir DIR] [--force-whisper] [--language es]
-         [--model tiny|base|small|medium|large-v3] [--start S --end S] [--max-frames 24] [--scene 0.3] [--no-frames]
-         [--cleanup] [--cookies-from-browser chrome | --cookies FILE]
+<python> "<skill_dir>/scripts/analizar.py" "<URL o ruta a .mp4>" --mode entender|estudiar
+         [--out-dir DIR] [--quality 480|720|1080|best] [--start S --end S] [--language es]
+         [--model small|medium] [--force-whisper] [--no-transcript] [--max-frames N] [--cleanup]
+         [--cookies-from-browser chrome | --cookies FILE]
 ```
 
-- Output: `--out-dir`, else `$ANALIZAR_OUTPUT`, else `./analizar-video-output/<id>/` in the cwd (ids: `<yt-id>`, `tiktok-<id>`, `instagram-<id>`). Point it outside `.claude/skills`.
-- Final stdout is JSON: `title`, `platform`, `duration`, `description`, `transcript_method`, `no_speech`, `frames`, `output_dir`, `timings_s`.
-- Files: `transcript.txt`, `transcript_timed.txt` (`[seconds] text`), `frames/frame_NNN_tTTTTTs.jpg` (name carries the timestamp), `metadata.json`, `video.mp4`, `audio.mp3`.
-- `--cleanup` deletes `video.mp4`/`audio.mp3` after processing (frames and transcript stay). Use it when the user only wants the summary.
-- A bad, private or unsupported URL exits with `metadata failed: <yt-dlp error>`; report that message to the user.
+- Salida: `--out-dir`, si no `$ANALIZAR_OUTPUT`, si no `./analizar-video-output/<id>/`. Fuera de OneDrive/git y de `.claude/skills`.
+- Archivos: `metadata.json`, `video.mp4` (no se copia si es local), `audio.mp3`, `transcript.txt`, `transcript_timed.txt` (`[s] texto`), `words.json` (Whisper: tiempo por palabra), `frames/frame_NNN_fFFFFF_tSSS.SSSs.jpg` (número de fotograma **y** tiempo exactos).
+- `entender`: 480p, 24 keyframes. `estudiar`: 1080p, 40 keyframes, guarda el video y corre `estudio.py auto` (ver §4).
+- URL mala/privada → `metadata failed: <error de yt-dlp>`: díselo tal cual. Cookies: **pregunta antes**.
 
-Done when `metadata.json` exists and either `transcript.txt` is non-empty or `no_speech` is true (silent or music-only video).
+## 3. Modo ENTENDER
 
-## 3. Summarize
+**Informe** (resumen, "de qué va"): lee `metadata.json` y la transcripción, mira los fotogramas y átalos a las líneas de `transcript_timed.txt` por tiempo. Escribe `summary.md` en la carpeta de salida: idea central en un párrafo, puntos clave con timestamps, qué aportan las imágenes (texto en pantalla, demos). Di qué método de transcripción se usó (`transcript_method`).
 
-1. Read `metadata.json` (title, description) and the transcript.
-2. View the frames (Read the jpgs) and tie each to the nearest `transcript_timed.txt` lines by timestamp.
-3. Write `summary.md` in the output dir: one-paragraph gist, key points with timestamps, what the frames add (slides, on-screen text, demos).
+**Pregunta puntual**: responde solo eso, con el timestamp y la prueba (cita de la transcripción o el fotograma). Si la respuesta depende de un momento que los keyframes no cubren, saca más: `estudio.py frames OUT --from F --to F` (fotogramas a resolución completa) o `--start/--end` en `analizar.py`.
 
-When `no_speech` is true, say the video has no speech and summarize from frames, title and description.
+`no_speech: true` → no hay voz (música o silencio): dilo y trabaja con imágenes, título y descripción. Todo lo que afirmes debe salir de la transcripción, un fotograma o la descripción.
 
-Done when every claim in the summary traces to the transcript, a frame, or the description.
+## 4. Modo ESTUDIAR
 
-## Transcript source
+### 4.1 Lo automático (`estudio.py auto`, ya corrido por `--mode estudiar`)
 
-- **Subtitles first** (YouTube only): manual subs, else the `*-orig` auto-captions, matched on the base language (`es-US` → `es-orig`/`es`); when the language is unknown, a lone manual track, else a lone `*-orig` track; with several candidates it does not guess, logs the languages and falls back to Whisper (`--language XX` picks that caption track instead). Seconds, not minutes. Auto-captions have no punctuation polish and mangle names/jargon; Whisper is cleaner on both.
-- **Whisper** when no subs exist (always for TikTok and Instagram) or with `--force-whisper`. Pass `--language xx` when auto-detect picks wrong (short or music-heavy clips).
-- **Model**: `small` is the default. Suggest `--model medium` (~1.5 GB download, roughly 3× slower on CPU) when the video is not English and the `small` transcript has garbled words or wrong-language runs. Ask the user before the first `medium` run, since it downloads the model.
-- `transcript_method` in the JSON says which was used; state it in the summary.
+En `OUT/estudio/`:
+- `auto.json` — resumen: fps, nº de planos, cortes/min, duración de planos, dibujos por segundo, paleta global, BPM.
+- `shots.json` — por plano: fotogramas, segundos, `drawings_per_sec` + `on_twos_hint` (en 1s/2s/3s), holds, energía de movimiento, cámara (paneo/tilt/temblor), hoja.
+- `shotNN_fA-B.jpg` — **hoja de contacto por plano** (todos los fotogramas si es corto, si no 18 repartidos; cada viñeta lleva `fNNN t.s`). Es tu forma principal de "ver" el movimiento.
+- `motion.png` (energía de movimiento + cortes), `palette.png/json` (paleta global y por plano, valores, saturación, cálido/frío), `audio.png/json` (onsets, BPM, % de cortes sobre un golpe vs. el azar).
 
-## Long videos
+Con muchos planos (>15), no abras todas las hojas: elige por `shots.json` (los más largos, los de más energía, los que piden las lentes).
 
-- Whisper `small` on CPU runs ~0.54× realtime (~10.5 min for a 20 min video, ~65 min for 2 h). Prefer subtitles; for non-YouTube long videos tell the user the estimate first and offer `--start/--end`.
-- `--start/--end` (seconds) restrict transcript and frames to that range; use it for "just the part about X" using the chapters in `description`.
-- Summarize long transcripts in chunks (~5 000 characters each, cut on `transcript_timed.txt` line boundaries), summarize each, then merge. A 20 min video is ~27k characters.
-- Frames cap at `--max-frames` (24), thinned evenly; scene detection falls back to fixed intervals when it finds fewer than 4 frames.
+### 4.2 Lo dirigido (tú eliges qué medir)
 
-## Platform quirks
+Tras mirar las hojas, profundiza en 2–4 momentos clave:
 
-- **YouTube**: subs path available; `video.mp4` is ≤480p.
-- **TikTok**: no subtitles, `language` is null. The audio is often background music (a lyric transcript is noise). When the transcript reads as song lyrics or is empty, say so and build the summary from frames, title and description.
-- **Instagram**: no subtitles, no `duration` in metadata (script probes it with ffprobe), generic title ("Video by …") so the description carries the text, no 480p format (downloads progressive mp4, frames scaled to 640 px). Signed URLs expire, so the script downloads right after the metadata call. Private reels / login-gated posts need cookies: **ask the user before** using `--cookies-from-browser`.
+```
+estudio.py sheet  OUT --from F --to F [--step 1] [--cols 6] [--width 300] [--crop x,y,w,h]   # cada fotograma
+estudio.py onion  OUT --from F --to F [--step 2] [--crop x,y,w,h]   # papel cebolla: arcos y espaciado
+estudio.py frames OUT --from F --to F [--crop x,y,w,h]              # stills a resolución completa (anatomía, línea)
+estudio.py track  OUT --from F --to F --box x,y,w,h [--scale-px PX --scale-unit m]
+```
 
-## Troubleshooting
+- `onion` resta el fondo estático: con la cámara quieta muestra arcos claros; si la cámara se mueve, recorta al sujeto (`--crop`) o usa `track`.
+- Coordenadas en **píxeles del video original** (míralas en un still de `frames`). `F` = número de fotograma de los nombres.
+- `track` sigue una caja (cadera, cabeza, objeto): CSV, `_spacing.jpg` (puntos de espaciado sobre el fotograma), `_speed.png`, y JSON con segmentos de movimiento + **easing** (lineal / ease-in / ease-out / ease-in-out), aceleración vertical (parábola), contactos y **rebotes** (alturas y restitución). `--scale-px` = cuántos px mide 1 metro (o 1 "altura de cuerpo" con `--scale-unit cuerpo`) para convertir a unidades reales y comparar con 9.81 m/s².
+- Las posiciones son **en pantalla**: si la cámara sigue al personaje, el movimiento medido es relativo a la cámara. Cruza con `camera` del plano antes de hablar de física.
+- Si dice `lost_at_frame`, el seguimiento se perdió (giro, oclusión, blur): vuelve a lanzar desde ahí con una caja nueva. Nunca reportes medidas de tramos perdidos.
 
-| Symptom | Cause → fix |
+### 4.3 Las lentes
+
+Lee **solo** las que pida el usuario (si no dice, todas, en este orden). Cada una trae qué mirar, qué medir y con qué comando:
+
+1. `references/lentes/animacion-fisica.md` — timing, espaciado, arcos, principios, peso, gravedad, ciclos.
+2. `references/lentes/personaje-anatomia.md` — proporciones, silueta, construcción, articulaciones, expresión.
+3. `references/lentes/arte-ambiente.md` — paleta, valores, línea, render, capas, parallax, luz, atmósfera.
+4. `references/lentes/camara-edicion-sonido.md` — planos, ritmo de cortes, movimientos de cámara, sincronía con audio.
+
+### 4.4 La entrega
+
+Escribe `estudio.md` en la carpeta de salida siguiendo `references/plantilla-estudio.md`: ficha técnica neutral (medidas con su evidencia: fotograma, hoja o gráfica) + **prompts de IA** según `references/prompts-ia.md`. Si el usuario tiene carpeta de proyecto de animación, copia `estudio.md` y las imágenes clave a `<proyecto>/referencias/<tema-o-autor>/` (pregunta la ruta la primera vez).
+
+Reglas del estudio:
+- Separa **medido** (números del script) de **observado** (lo que ves en hojas) de **inferido** (cómo crees que se hizo). Marca cada afirmación.
+- Detecta el origen: dibujo a mano, 3D, cut-out, **video generado por IA** (la descripción lo suele decir; señales: morphing de detalles, manos/caras que cambian entre fotogramas, física "flotante", todo en 1s con blur de movimiento). Cambia qué se puede aprender y cómo se escriben los prompts.
+- Se estudia la **técnica**, no se copia la obra: los prompts describen estilo, movimiento y cámara con palabras propias; no nombres personajes, marcas ni artistas como objetivo a imitar.
+
+## Transcripción
+
+- **Subtítulos primero** (solo YouTube): manuales, si no `*-orig`; idioma base (`es-US` → `es`); con varias pistas y sin idioma no adivina y usa Whisper (`--language XX` elige).
+- **Whisper** sin subtítulos (siempre en TikTok/Instagram/local) o con `--force-whisper`; da tiempos por palabra. `--model medium` si el texto sale mal en no-inglés (pregunta antes: descarga ~1.5 GB).
+- TikTok suele traer música: si la transcripción parece letra de canción o está vacía, dilo.
+
+## Videos largos
+
+- Whisper `small` en CPU ≈ 0.5× tiempo real. Avisa la estimación antes en videos no-YouTube largos y ofrece `--start/--end`.
+- En Estudiar, limita a los tramos que importan (`--start/--end`): 1080p + análisis por fotograma de un video de 20 min es lento y no aporta.
+- Resume transcripciones largas por trozos de ~5 000 caracteres y luego une.
+
+## Problemas conocidos
+
+| Síntoma | Causa → arreglo |
 |---|---|
-| Subtitles skipped though the video has captions | Metadata language is `es-US` but tracks are `es-orig`/`es` → fixed by base-language match; check `lang … sub candidates` in the log |
-| `cuda failed, cpu fallback: Library cublas64_12.dll …` | A CUDA device is visible but its libs are missing (GTX 1650 box). Logged once per run, then CPU int8 runs; with no CUDA device the attempt is skipped. Installing `nvidia-cublas-cu12`/cudnn would speed it up (untested) |
-| `metadata failed: ERROR: …` | Invalid/removed/unsupported URL, or private post: read the yt-dlp error shown |
-| Empty transcript, `no speech detected` | Silent or music-only video → summarize from frames/title/description |
-| `RuntimeError: mkl_malloc: failed to allocate memory` on CPU | Half-built CUDA model still referenced → script sets `m = None; gc.collect()` before the CPU load |
-| `duration` null / crash in frames (Instagram) | No duration in metadata → ffprobe on `audio.mp3` |
-| Instagram downloads wrong/audio-only stream | `height<=480` matches nothing → platform selector `b[height<=480][ext=mp4]/…/worst*[vcodec!=none]` |
-| Whisper says English, text is garbage (TikTok) | Music, no speech → `--language`, or lean on frames |
-| `impersonation … no impersonate target` (TikTok) | Harmless warning |
-| `unauthenticated requests to the HF Hub` | Harmless; set `HF_TOKEN` for faster model download |
-| `metadata failed` / empty `-J` / HTTP 403 / bot-check | yt-dlp outdated (`pip install -U yt-dlp` / `winget upgrade yt-dlp.yt-dlp`), or private/age-gated → cookies (ask first); YouTube may also need `deno` (install only if yt-dlp asks) |
-| Mojibake in channel name on console | Console encoding only; files are UTF-8. Set `PYTHONIOENCODING=utf-8` |
-| PowerShell piping JSON into python fails (BOM) | Don't pipe; the script calls yt-dlp itself |
-| `audio download failed` | Private/removed video or outdated yt-dlp (see above) |
+| `metadata failed` / 403 / bot-check | yt-dlp viejo (`pip install -U yt-dlp`) o post privado → cookies (pregunta) |
+| `video download failed` | Privado/eliminado o yt-dlp viejo |
+| `cuda failed, cpu fallback: … cublas64_12.dll` | GPU visible sin librerías CUDA → CPU int8, solo más lento |
+| `drawings_per_sec` ≈ fps en algo claramente "en 2s" | Cámara, partículas o grano mueven todo el cuadro: confírmalo con `sheet --crop` sobre el personaje |
+| `casi todo en 1s (… 24 fps convertido a 30)` | Pulldown de TikTok, no una decisión de animación |
+| Cortes de más en destellos o barridos de primer plano | Revísalos en la hoja; el detector busca imágenes nuevas que se mantienen |
+| `camera` dice paneo pero es el personaje | Es el movimiento global dominante: un personaje grande lo engaña; verifícalo en la hoja |
+| `track` con `lost_at_frame` | Giro/oclusión/blur: relanza desde ese fotograma con caja nueva, más grande o en otra parte del cuerpo |
+| `estudio_auto` lento | Análisis por fotograma en CPU (~25–40 ms/fotograma con la CPU libre): usa `--start/--end` |
+| Instagram sin `duration` / formato raro | El script usa ffprobe y selectores por plataforma |
+| Mojibake en consola | Solo consola; archivos UTF-8. `PYTHONIOENCODING=utf-8` |
 
-`video.mp4`/`audio.mp3` stay in the output dir; delete them when done, and keep the output dir out of OneDrive/git sync.
+Al terminar, borra `video.mp4`/`audio.mp3` si el usuario no los quiere (`--cleanup` en Entender).
