@@ -1,0 +1,4 @@
+faster-whisper>=1.2
+yt-dlp>=2026.8
+numpy>=1.26
+# also needed on PATH: ffmpeg + ffprobe (winget install Gyan.FFmpeg)
